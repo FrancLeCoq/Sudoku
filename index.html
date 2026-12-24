@@ -469,7 +469,7 @@ const I18N = {
     walletFranc:'✅ <b>$FRANC détecté !</b>', walletNo:'⚠️ Wallet connecté — aucun $FRANC',
     walletNone:'👛 Wallet non connecté', confirmQuit:'Quitter la partie ? La progression sera sauvegardée.',
     wConnected:'✅ Connecté', wNoFranc:'⚠️ Connecté — aucun $FRANC', wNotConnected:'Non connecté',
-    newScore:'🎉 Nouveau record ! $FRANC sauvegardé', francWon:'$FRANC virtuels gagnés'
+    newScore:'🎉 Score enregistré', francWon:'$FRANC virtuels gagnés'
   },
   en:{
     tagline:'LE COQ FRANCIS', comp:'COMPETITION', unique:'SINGLE GRID', wallet:'CONNECT WALLET',
@@ -498,7 +498,7 @@ const I18N = {
     walletFranc:'✅ <b>$FRANC detected!</b>', walletNo:'⚠️ Wallet connected — no $FRANC',
     walletNone:'👛 Wallet not connected', confirmQuit:'Quit the game? Progress will be saved.',
     wConnected:'✅ Connected', wNoFranc:'⚠️ Connected — no $FRANC', wNotConnected:'Not connected',
-    newScore:'🎉 New record! $FRANC saved', francWon:'virtual $FRANC earned'
+    newScore:'🎉 Score saved', francWon:'virtual $FRANC earned'
   }
 };
 let lang = localStorage.getItem('flc_lang') || 'fr';
@@ -597,10 +597,8 @@ function makePuzzle(clues){
     if(puzzle[r][c]===0)continue;
     const backup=puzzle[r][c];
     puzzle[r][c]=0;
-    // keep uniqueness for medium+ ; for easy levels allow faster generation
-    if(clues<40){
-      if(countSolutions(puzzle,2)!==1){puzzle[r][c]=backup;continue;}
-    }
+    // every level must have exactly one solution, otherwise a valid grid could be refused
+    if(countSolutions(puzzle,2)!==1){puzzle[r][c]=backup;continue;}
     removed++;
   }
   return {puzzle, solution};
@@ -615,6 +613,7 @@ function freshGame(mode, levelIndex){
   return {
     mode,            // 'comp' | 'unique'
     levelIndex,
+    uniq:true,       // generated with a single solution (older saves lack this flag)
     puzzle:puzzle.map(r=>r.slice()),
     given:puzzle.map(r=>r.map(v=>v!==0)),
     solution,
@@ -814,28 +813,52 @@ function resumeCompetition(){
   G=saved;
   // rebuild Set notes
   G.notes=G.notes.map(row=>row.map(arr=>new Set(arr)));
+  // drop a wrong digit left on the board if the app was closed right after a mistake
+  for(let r=0;r<9;r++)for(let c=0;c<9;c++)
+    if(!G.given[r][c] && G.puzzle[r][c]!==G.solution[r][c]) G.puzzle[r][c]=0;
   G.startTime=Date.now()-(G.elapsed||0);
   startGame();
+  // grid already won before the app was closed: show the choice again, reward already paid
+  if(G.won || isComplete()){ G.won=true; showCompWin(); }
 }
 
+/* Each game keeps its own keys: every Francis game shares the same localStorage. */
+const SAVE_KEY='flc_sudoku_save', SCORES_KEY='flc_sudoku_scores';
+function isSudokuSave(s){return !!(s && Array.isArray(s.puzzle) && s.puzzle.length===9 && Array.isArray(s.solution) && s.solution.length===9 && s.given && s.notes);}
+(function migrateOldKeys(){
+  try{
+    if(localStorage.getItem(SAVE_KEY)===null){
+      const s=JSON.parse(localStorage.getItem('flc_compSave')||'null');
+      if(isSudokuSave(s)){ localStorage.setItem(SAVE_KEY,JSON.stringify(s)); localStorage.removeItem('flc_compSave'); }
+    }
+    if(localStorage.getItem(SCORES_KEY)===null){
+      const a=JSON.parse(localStorage.getItem('flc_scores')||'[]');
+      localStorage.setItem(SCORES_KEY,JSON.stringify(a.filter(x=>x && typeof x.levels==='number')));
+    }
+  }catch(e){}
+})();
 function loadCompSave(){
-  try{const s=localStorage.getItem('flc_compSave'); return s?JSON.parse(s):null;}catch(e){return null;}
+  try{
+    const s=JSON.parse(localStorage.getItem(SAVE_KEY)||'null');
+    if(!isSudokuSave(s) || !(s.lives>0)) return null;
+    return s;
+  }catch(e){return null;}
 }
 function saveComp(){
-  if(!G||G.mode!=='comp')return;
+  if(!G||G.mode!=='comp'||G.over)return;
   const copy=JSON.parse(JSON.stringify(G, (k,v)=> v instanceof Set ? [...v] : v));
-  localStorage.setItem('flc_compSave',JSON.stringify(copy));
+  localStorage.setItem(SAVE_KEY,JSON.stringify(copy));
 }
-function clearCompSave(){localStorage.removeItem('flc_compSave');}
+function clearCompSave(){localStorage.removeItem(SAVE_KEY);}
 
 /* ---- Scores (top 3) ---- */
-function getScores(){try{return JSON.parse(localStorage.getItem('flc_scores')||'[]');}catch(e){return [];}}
+function getScores(){try{return JSON.parse(localStorage.getItem(SCORES_KEY)||'[]');}catch(e){return [];}}
 function saveScore(total, levelsCleared, franc){
   const arr=getScores();
   arr.push({score:total, levels:levelsCleared, franc, date:Date.now()});
   arr.sort((a,b)=>b.score-a.score);
   const top=arr.slice(0,3);
-  localStorage.setItem('flc_scores',JSON.stringify(top));
+  localStorage.setItem(SCORES_KEY,JSON.stringify(top));
   return top.findIndex(s=>s.score===total && s.date===arr.find(x=>x.score===total)?.date);
 }
 function renderScores(){
@@ -1038,8 +1061,37 @@ function selectCell(r,c){
 /* =====================================================================
    INPUT
    ===================================================================== */
+/* Older saves may hold a grid with several solutions: if the digit still leads to a
+   complete valid grid, adopt that solution instead of counting a mistake. */
+function adoptAlternative(r,c,n){
+  if(G.uniq) return false;
+  const g=G.puzzle.map((row,i)=>row.map((v,j)=>(G.given[i][j]||v===G.solution[i][j])?v:0));
+  g[r][c]=0;
+  const ok=(a,b,m)=>{
+    for(let i=0;i<9;i++) if(g[a][i]===m||g[i][b]===m) return false;
+    const br=3*((a/3)|0),bc=3*((b/3)|0);
+    for(let i=0;i<3;i++)for(let j=0;j<3;j++) if(g[br+i][bc+j]===m) return false;
+    return true;
+  };
+  if(!ok(r,c,n)) return false;
+  g[r][c]=n;
+  const solve=()=>{
+    for(let q=0;q<81;q++){
+      const a=(q/9)|0,b=q%9;
+      if(g[a][b]===0){
+        for(let m=1;m<=9;m++) if(ok(a,b,m)){ g[a][b]=m; if(solve()) return true; g[a][b]=0; }
+        return false;
+      }
+    }
+    return true;
+  };
+  if(!solve()) return false;
+  G.solution=g;
+  return true;
+}
+
 function inputNumber(n){
-  if(!G.selected)return;
+  if(!G.selected||G.over||G.won)return;
   const {r,c}=G.selected;
   if(G.given[r][c])return;
   if(notesMode){
@@ -1061,7 +1113,7 @@ function inputNumber(n){
   // ---- competition: live check ----
   G.puzzle[r][c]=n;
   G.notes[r][c].clear();
-  if(n===G.solution[r][c]){
+  if(n===G.solution[r][c] || adoptAlternative(r,c,n)){
     cellEl(r,c).classList.remove('err');
     renderBoard();
     persist();
@@ -1071,16 +1123,16 @@ function inputNumber(n){
     cell.classList.add('err'); cell.textContent=n;
     if(navigator.vibrate)navigator.vibrate(120);
     G.lives--;
-    persist();
     if(G.lives<=0){
       // fatal error — keep the wrong digit on board, go straight to defeat sequence
       updateHUD();
-      setTimeout(()=>onGameOver(), 700);
+      onGameOver();
       return;
     }
+    persist();
     // non-fatal: flash sad coq, then clear the wrong digit
     flashLifeLost();
-    setTimeout(()=>{ if(G && G.puzzle[r][c]===n && n!==G.solution[r][c]){G.puzzle[r][c]=0; renderBoard();} },550);
+    setTimeout(()=>{ if(G && G.puzzle[r][c]===n && n!==G.solution[r][c]){G.puzzle[r][c]=0; renderBoard(); persist();} },550);
   }
   updateHUD();
 }
@@ -1100,14 +1152,14 @@ function toggleNotes(){
   document.getElementById('toolNotes').classList.toggle('active',notesMode);
 }
 function eraseCell(){
-  if(!G.selected)return;
+  if(!G.selected||G.over||G.won)return;
   const {r,c}=G.selected;
   if(G.given[r][c])return;
   G.puzzle[r][c]=0; G.notes[r][c].clear();
   renderBoard(); persist();
 }
 function hintCell(){
-  if(G.mode!=='comp')return; // hints only in competition
+  if(G.mode!=='comp'||G.over||G.won)return; // hints only in competition
   if(G.hintsUsed>=MAX_HINTS){ toast(t('maxHints')); return; }
   if(getFranc()<HINT_COST){ toast(t('noFranc')); return; }
   if(!G.selected){toast(t('noHint'));return;}
@@ -1131,7 +1183,7 @@ function updateHintLabel(){
 /* Paid counting help — competition only, 400 $FRANC, lasts the whole run */
 const COUNT_COST = 400;
 function buyCountHelp(){
-  if(!G || G.mode!=='comp')return;
+  if(!G || G.mode!=='comp'||G.over||G.won)return;
   if(G.countHelp){ toast(t('countOn')); return; }   // already active
   if(getFranc()<COUNT_COST){ toast(t('noFrancCount')); return; }
   addFranc(-COUNT_COST);
@@ -1169,28 +1221,15 @@ function persist(){
    WIN / LOSE / GAME OVER
    ===================================================================== */
 function onWin(){
+  if(G.won)return;                               // a grid is only paid once
+  G.won=true;
   stopTimer();
   G.elapsed=Date.now()-G.startTime;
   if(G.mode==='comp'){
     addFranc(GRID_REWARD);                       // +600 $FRANC flat
     G.francEarned=(G.francEarned||0)+GRID_REWARD; // earned this run (for TOP3)
-    const hasNext=G.levelIndex < LEVELS.length-1;
-    setMiniCoq(IMG.coq_coeur, 30000);            // floating heart-eyes coq for 30s
     persist();
-    showModal({
-      img:IMG.coq_coeur, cls:'win', title:t('bravo'),
-      score:`+${GRID_REWARD} $FRANC`,
-      text: hasNext ? t('nextLvl') : t('allDone'),
-      btn1: hasNext ? t('nextLevel') : t('backMenu'),
-      btn2: t('toMenu'),
-      action1: hasNext ? ()=>{ G.levelIndex++; const np=makePuzzle(LEVELS[G.levelIndex].clues);
-          G.puzzle=np.puzzle.map(r=>r.slice()); G.given=np.puzzle.map(r=>r.map(v=>v!==0));
-          G.solution=np.solution; G.notes=Array.from({length:9},()=>Array.from({length:9},()=>new Set()));
-          G.selected=null; G.errors=0; G.hintsUsed=0; G.startTime=Date.now(); G.elapsed=0;
-          closeModal(); startGame();
-        } : ()=>finishCompetition(),
-      action2: ()=>finishCompetition()
-    });
+    showCompWin();
   } else {
     // unique — one shot, no $FRANC
     setMiniCoq(IMG.coq_coeur, 30000);
@@ -1204,9 +1243,32 @@ function onWin(){
   }
 }
 
+/* Competition win dialog — also shown when resuming a grid that was already won */
+function showCompWin(){
+  stopTimer();
+  updateHUD();
+  const hasNext=G.levelIndex < LEVELS.length-1;
+  setMiniCoq(IMG.coq_coeur, 30000);            // floating heart-eyes coq for 30s
+  showModal({
+    img:IMG.coq_coeur, cls:'win', title:t('bravo'),
+    score:`+${GRID_REWARD} $FRANC`,
+    text: hasNext ? t('nextLvl') : t('allDone'),
+    btn1: hasNext ? t('nextLevel') : t('backMenu'),
+    btn2: t('toMenu'),
+    action1: hasNext ? ()=>{ G.levelIndex++; const np=makePuzzle(LEVELS[G.levelIndex].clues);
+        G.puzzle=np.puzzle.map(r=>r.slice()); G.given=np.puzzle.map(r=>r.map(v=>v!==0));
+        G.solution=np.solution; G.notes=Array.from({length:9},()=>Array.from({length:9},()=>new Set()));
+        G.selected=null; G.errors=0; G.hintsUsed=0; G.startTime=Date.now(); G.elapsed=0;
+        G.won=false; G.uniq=true;
+        closeModal(); startGame(); persist();
+      } : ()=>finishCompetition(),
+    action2: ()=>finishCompetition()
+  });
+}
+
 /* Validate button — UNIQUE mode only: one-shot check */
 function validateUnique(){
-  if(!G || G.mode!=='unique')return;
+  if(!G || G.mode!=='unique' || G.over || G.won)return;
   // check grid fully filled
   let full=true;
   for(let r=0;r<9;r++)for(let c=0;c<9;c++) if(G.puzzle[r][c]===0)full=false;
@@ -1241,6 +1303,13 @@ function finishCompetition(){
    ===================================================================== */
 function playDefeatSequence(onDone){
   stopTimer();
+  const game=G;
+  // the player may leave (Menu) while the sequence is running: stop it there
+  const gone=()=>{
+    if(G===game && !document.getElementById('screenGame').classList.contains('hidden')) return false;
+    document.body.classList.remove('locked-board');
+    return true;
+  };
   // lock interaction during the sequence
   document.body.classList.add('locked-board');
   const cells=document.querySelectorAll('#board .cell');
@@ -1257,10 +1326,12 @@ function playDefeatSequence(onDone){
   wrong.forEach(cell=>{ cell.classList.remove('err','sel','peer','same'); cell.classList.add('wrong-blink'); });
 
   setTimeout(()=>{
+    if(gone())return;
     // PHASE 2 — fade out wrong digits (2s)
     wrong.forEach(cell=>{ cell.classList.remove('wrong-blink'); cell.classList.add('wrong-fade'); });
 
     setTimeout(()=>{
+      if(gone())return;
       // PHASE 3 — reveal full correct solution in green bold (5s)
       cells.forEach(cell=>{
         const r=+cell.dataset.r, c=+cell.dataset.c;
@@ -1272,6 +1343,7 @@ function playDefeatSequence(onDone){
       });
 
       setTimeout(()=>{
+        if(gone())return;
         document.body.classList.remove('locked-board');
         onDone();
       }, 5000); // phase 3 duration
@@ -1280,6 +1352,7 @@ function playDefeatSequence(onDone){
 }
 
 function onLoseUnique(){
+  G.over=true;
   playDefeatSequence(()=>{
     showModal({
       img:IMG.coq_triste, cls:'lose', title:t('gameOver'),
@@ -1292,6 +1365,8 @@ function onLoseUnique(){
 }
 
 function onGameOver(){
+  if(G.over)return;
+  G.over=true;           // from here nothing is saved any more
   const francRun=(G.francEarned||0);
   const levelsCleared=Math.max(1,G.levelIndex);
   saveScore(francRun, levelsCleared, francRun);
@@ -1370,6 +1445,7 @@ function showLockModal(kind){
    QUIT
    ===================================================================== */
 function quitGame(){
+  document.body.classList.remove('locked-board');
   if(G && G.mode==='comp'){
     persist();
     show('screenMenu');
